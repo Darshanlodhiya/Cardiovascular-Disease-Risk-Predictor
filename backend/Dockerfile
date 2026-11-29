@@ -11,7 +11,6 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r re
 
 COPY backend/main.py ./main.py
 COPY backend/models ./models
-COPY CVD_Dataset.csv ./CVD_Dataset.csv
 
 EXPOSE 8003
 
