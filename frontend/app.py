@@ -8,7 +8,11 @@ import os
 # ==============================
 st.set_page_config(page_title="CVD Risk Predictor", layout="wide")
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8003")
+API_BASE_URL = os.getenv(
+    "API_BASE_URL",
+    "https://cardiovascular-disease-risk-predictor.onrender.com",
+).rstrip("/")
+
 API_URL = f"{API_BASE_URL}/predict"
 MODEL_COMPARISON_URL = f"{API_BASE_URL}/model-comparison"
 
