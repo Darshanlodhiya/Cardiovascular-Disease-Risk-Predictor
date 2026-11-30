@@ -1,6 +1,6 @@
 # Cardiovascular Disease (CVD) Risk Predictor
 
-Live Link: http://51.21.161.187:8501/
+Live Link: https://cardiovascular-disease-risk-predictor-hfhn.onrender.com/
 
 An end-to-end machine learning application that estimates cardiovascular disease risk, explains *why* the model predicted that risk, and suggests practical next actions.
 
