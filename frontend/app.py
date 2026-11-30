@@ -12,7 +12,6 @@ API_BASE_URL = os.getenv(
     "API_BASE_URL",
     "https://cardiovascular-disease-risk-predictor.onrender.com",
 ).rstrip("/")
-API_REQUEST_TIMEOUT_SECONDS = 60
 
 API_URL = f"{API_BASE_URL}/predict"
 MODEL_COMPARISON_URL = f"{API_BASE_URL}/model-comparison"
