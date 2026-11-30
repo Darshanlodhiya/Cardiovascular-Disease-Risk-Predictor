@@ -10,7 +10,7 @@ st.set_page_config(page_title="CVD Risk Predictor", layout="wide")
 
 API_BASE_URL = os.getenv(
     "API_BASE_URL",
-    "http://127.0.0.1:8003",
+    "https://cardiovascular-disease-risk-predictor.onrender.com",
 ).rstrip("/")
 API_REQUEST_TIMEOUT_SECONDS = 60
 
