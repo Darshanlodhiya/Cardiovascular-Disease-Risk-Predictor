@@ -11,5 +11,6 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r re
 
 COPY backend/main.py ./main.py
 COPY backend/models ./models
+COPY CVD_Dataset.csv ./CVD_Dataset.csv
 
 CMD sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8003}"

@@ -10,8 +10,9 @@ st.set_page_config(page_title="CVD Risk Predictor", layout="wide")
 
 API_BASE_URL = os.getenv(
     "API_BASE_URL",
-    "https://cardiovascular-disease-risk-predictor.onrender.com",
+    "http://127.0.0.1:8003",
 ).rstrip("/")
+API_REQUEST_TIMEOUT_SECONDS = 60
 
 API_URL = f"{API_BASE_URL}/predict"
 MODEL_COMPARISON_URL = f"{API_BASE_URL}/model-comparison"
@@ -160,7 +161,11 @@ if st.button("Predict Risk"):
     }
 
     try:
-        response = requests.post(API_URL, json=payload)
+        response = requests.post(
+            API_URL,
+            json=payload,
+            timeout=API_REQUEST_TIMEOUT_SECONDS,
+        )
 
         if response.status_code == 200:
             result = response.json()
@@ -175,20 +180,27 @@ if st.button("Predict Risk"):
 
             col1.metric("Risk probability", risk_text if risk_text is not None else (f"{risk_pct}%" if risk_pct is not None else "—"))
             col2.metric("Predicted class (0/1)", "—" if cvd_risk is None else str(cvd_risk))
-            col3.metric("Category", result["risk_level"])
+            col3.metric("Category", result.get("risk_level", "Unavailable"))
+            if result.get("probability_error"):
+                st.warning(f"Probability fallback used: {result['probability_error']}")
 
             # Explanation (user-friendly)
             breakdown = result.get("shap_breakdown", None)
             shap_data = result.get("shap_values", None)
 
-            if breakdown is not None and len(breakdown) > 0:
+            if isinstance(breakdown, list) and breakdown:
                 st.subheader("🔍 Why this prediction? (Easy explanation)")
 
                 base_pct = result.get("shap_base_probability", None)
-                if base_pct is not None:
-                    st.caption(f"Baseline risk: **{base_pct:.2f}%** → Your risk: **{risk_pct:.2f}%**")
+                if base_pct is not None and risk_pct is not None:
+                    st.caption(f"Baseline risk: **{float(base_pct):.2f}%** → Your risk: **{float(risk_pct):.2f}%**")
 
                 df_breakdown = pd.DataFrame(breakdown)
+                if "feature" not in df_breakdown.columns:
+                    df_breakdown["feature"] = "Unknown"
+                if "pct_points" not in df_breakdown.columns:
+                    df_breakdown["pct_points"] = 0.0
+                df_breakdown["feature"] = df_breakdown["feature"].fillna("Unknown").astype(str)
                 df_breakdown["pct_points"] = pd.to_numeric(df_breakdown["pct_points"], errors="coerce").fillna(0.0)
                 # Keep very small effects; we'll render with higher precision if needed.
                 df_breakdown = df_breakdown[df_breakdown["pct_points"].abs() > 1e-10]
@@ -274,10 +286,13 @@ if st.button("Predict Risk"):
 
             else:
                 # If backend sends an explanation error, show a friendly message.
-                if isinstance(shap_data, dict) and "error" in shap_data:
-                    st.warning(f"Explanation not available: {shap_data['error']}")
+                explanation_error = result.get("explanation_error")
+                if not explanation_error and isinstance(shap_data, dict):
+                    explanation_error = shap_data.get("error")
+                if explanation_error:
+                    st.warning(f"Explanation not available: {explanation_error}")
                 else:
-                    st.info("Explanation is unavailable (effects may be extremely small for this input). Try changing a few inputs and predict again.")
+                    st.info("No non-zero explanation factors were returned for this input.")
 
         else:
             st.error(f"API Error: {response.text}")
@@ -301,29 +316,63 @@ if show_model_comparison:
     )
     if st.button("Run Comparison"):
         try:
-            r = requests.get(MODEL_COMPARISON_URL, params={"force": "true"}, timeout=120)
+            r = requests.get(MODEL_COMPARISON_URL, timeout=120)
             if r.status_code != 200:
                 st.error(f"Backend error: {r.text}")
             else:
                 st.session_state["model_comparison"] = r.json()
-        except Exception as e:
+        except requests.RequestException as e:
             st.error(f"Connection Error: {e}")
 
     data = st.session_state.get("model_comparison")
-    if data and "models" in data:
-        df_models = pd.DataFrame(data["models"])
-        df_ok = df_models[df_models.get("available", False) == True].copy()
-        df_bad = df_models[df_models.get("available", False) != True].copy()
+    if isinstance(data, dict) and isinstance(data.get("models"), list):
+        models = data["models"]
+        df_models = pd.DataFrame(models)
+        if "available" not in df_models.columns:
+            df_models["available"] = False
+        df_ok = df_models[df_models["available"].eq(True)].copy()
+        df_bad = df_models[~df_models["available"].eq(True)].copy()
+
+        available_details = [item for item in models if item.get("available")]
+        first_detail = available_details[0] if available_details else {}
+        n_rows = data.get("n_rows", first_detail.get("n_rows"))
+        test_size = first_detail.get("test_size")
+        random_state = first_detail.get("random_state")
+        metadata = [
+            f"Dataset: `{data.get('dataset', 'CVD_Dataset.csv')}`",
+            f"Target: `{data.get('target', 'CVD_Risk')}`",
+        ]
+        if n_rows is not None:
+            try:
+                metadata.append(f"Rows: {int(n_rows):,}")
+            except (TypeError, ValueError):
+                metadata.append(f"Rows: {n_rows}")
+        if test_size is not None:
+            metadata.append(f"Validation split: {float(test_size):.0%}")
+        if random_state is not None:
+            metadata.append(f"Random state: {random_state}")
+        st.caption(" · ".join(metadata))
 
         if not df_ok.empty:
             cols = ["model_key", "roc_auc", "accuracy", "f1", "precision", "recall"]
             for c in cols:
                 if c not in df_ok.columns:
                     df_ok[c] = None
+            for c in cols[1:]:
+                df_ok[c] = pd.to_numeric(df_ok[c], errors="coerce")
             df_ok = df_ok[cols].sort_values(["roc_auc", "accuracy"], ascending=False).reset_index(drop=True)
 
             st.subheader("Results (models with higher ROC-AUC & Recall are better)")
             st.dataframe(df_ok.style.format({"roc_auc": "{:.4f}", "accuracy": "{:.4f}", "f1": "{:.4f}", "precision": "{:.4f}", "recall": "{:.4f}"}))
+
+            confusion_rows = []
+            for item in available_details:
+                matrix = item.get("confusion_matrix")
+                if isinstance(matrix, dict):
+                    confusion_rows.append({"model_key": item.get("model_key", "Unknown"), **matrix})
+            if confusion_rows:
+                with st.expander("Validation details: confusion matrices"):
+                    st.dataframe(pd.DataFrame(confusion_rows).set_index("model_key"))
 
         if not df_bad.empty:
             st.subheader("Unavailable / failed models")
@@ -332,3 +381,5 @@ if show_model_comparison:
                 if c not in df_bad.columns:
                     df_bad[c] = ""
             st.dataframe(df_bad[cols])
+        elif df_ok.empty:
+            st.warning("The backend returned no available model metrics.")

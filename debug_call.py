@@ -40,19 +40,18 @@ def main() -> int:
         "model_name": "tuned_ensemble2.pkl",
     }
 
-    for port in (8000, 8001, 8002):
-        url = f"http://127.0.0.1:{port}/predict"
+    url = "http://127.0.0.1:8003/predict"
+    try:
+        r = requests.post(url, json=payload, timeout=60)
+        print(f"\n=== {url} ===")
+        print("status:", r.status_code)
         try:
-            r = requests.post(url, json=payload, timeout=10)
-            print(f"\n=== {url} ===")
-            print("status:", r.status_code)
-            try:
-                print(json.dumps(r.json(), indent=2)[:5000])
-            except Exception:
-                print(r.text[:5000])
-        except Exception as e:
-            print(f"\n=== {url} ===")
-            print("ERROR:", e)
+            print(json.dumps(r.json(), indent=2)[:5000])
+        except Exception:
+            print(r.text[:5000])
+    except Exception as e:
+        print(f"\n=== {url} ===")
+        print("ERROR:", e)
 
     return 0
 

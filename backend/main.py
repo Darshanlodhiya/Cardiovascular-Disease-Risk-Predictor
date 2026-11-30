@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import Literal, Annotated
+from pathlib import Path
 import sys
 import os
 import shap
@@ -43,6 +44,17 @@ sys.modules["__main__"].ThresholdModel = ThresholdModel
 MODEL_REGISTRY = {}
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATASET_PATH = next(
+    (
+        path
+        for path in (
+            Path(BASE_DIR) / "CVD_Dataset.csv",
+            Path(BASE_DIR).parent / "CVD_Dataset.csv",
+        )
+        if path.is_file()
+    ),
+    Path(BASE_DIR) / "CVD_Dataset.csv",
+)
 
 def load_model(filename):
     try:
@@ -104,68 +116,77 @@ def _get_or_build_tree_explainer(model_key: str, selected_model):
         return None
 
 
-def _compute_shap_values_and_base(model_key: str, selected_model, input_df: pd.DataFrame) -> tuple[dict, float]:
+def _compute_shap_values_and_base(
+    model_key: str,
+    selected_model,
+    input_df: pd.DataFrame,
+) -> tuple[dict, float, bool]:
     """
-    Returns ({feature: shap_value}, base_value) for the positive class when possible.
-    base_value is SHAP's expected value for the same output (typically log-odds).
+    Returns ({feature: shap_value}, base_value, base_is_probability) for the positive class.
+    TreeSHAP output may be probability or log-odds; permutation SHAP uses probability.
     """
     # 1) Preferred: TreeExplainer (fast, accurate for tree models)
     explainer = _get_or_build_tree_explainer(model_key, selected_model)
     if explainer is not None:
-        shap_values = explainer.shap_values(input_df)
+        try:
+            shap_values = explainer.shap_values(input_df)
 
-        # classification can return list[class_index] arrays
-        if isinstance(shap_values, list):
-            arr = np.asarray(shap_values[1])
-            # expected: (n_samples, n_features)
-            # sometimes: (n_samples, n_features, n_outputs)
-            if arr.ndim == 3 and arr.shape[-1] >= 2:
-                values_1d = arr[0, :, 1]
-            elif arr.ndim == 2:
-                values_1d = arr[0, :]
+            # classification can return list[class_index] arrays
+            if isinstance(shap_values, list):
+                arr = np.asarray(shap_values[1])
+                if arr.ndim == 3 and arr.shape[-1] >= 2:
+                    values_1d = arr[0, :, 1]
+                elif arr.ndim == 2:
+                    values_1d = arr[0, :]
+                else:
+                    values_1d = arr.reshape(-1)
             else:
-                values_1d = arr.reshape(-1)
-        else:
-            arr = np.asarray(shap_values)
-            # can be (n_samples, n_features) or (n_samples, n_features, n_outputs)
-            if arr.ndim == 3 and arr.shape[-1] >= 2:
-                values_1d = arr[0, :, 1]
-            elif arr.ndim == 2:
-                values_1d = arr[0, :]
-            else:
-                values_1d = arr.reshape(-1)
+                arr = np.asarray(shap_values)
+                if arr.ndim == 3 and arr.shape[-1] >= 2:
+                    values_1d = arr[0, :, 1]
+                elif arr.ndim == 2:
+                    values_1d = arr[0, :]
+                else:
+                    values_1d = arr.reshape(-1)
 
-        values_1d = np.asarray(values_1d, dtype=float)
+            values_1d = np.asarray(values_1d, dtype=float)
 
-        # Some wrapped/ensemble models may allow TreeExplainer construction but yield
-        # effectively-all-zero SHAP values. If that happens, fall back to a robust
-        # model-agnostic explainer so the UI shows meaningful attributions.
-        if np.all(~np.isfinite(values_1d)) or np.allclose(values_1d, 0.0, atol=1e-10):
-            explainer = None  # trigger fallback below
-        else:
-            expected = getattr(explainer, "expected_value", 0.0)
-            if isinstance(expected, (list, tuple, np.ndarray)):
-                base_value = float(np.asarray(expected).reshape(-1)[1] if len(expected) > 1 else np.asarray(expected).reshape(-1)[0])
-            else:
-                base_value = float(expected)
+            # Some wrapped/ensemble models yield invalid or effectively-zero TreeSHAP
+            # values; use the model-agnostic explainer instead.
+            if np.all(np.isfinite(values_1d)) and not np.allclose(values_1d, 0.0, atol=1e-10):
+                expected = getattr(explainer, "expected_value", 0.0)
+                if isinstance(expected, (list, tuple, np.ndarray)):
+                    expected_values = np.asarray(expected).reshape(-1)
+                    base_value = float(expected_values[1] if len(expected_values) > 1 else expected_values[0])
+                else:
+                    base_value = float(expected)
 
-            shap_values_dict = {feature: float(val) for feature, val in zip(input_df.columns, values_1d)}
-            return shap_values_dict, base_value
+                shap_values_dict = {feature: float(val) for feature, val in zip(input_df.columns, values_1d)}
+                try:
+                    model_probability = float(selected_model.predict_proba(input_df)[0][1])
+                except Exception:
+                    model_probability = float(selected_model.predict(input_df)[0])
+                clipped_probability = float(np.clip(model_probability, 1e-12, 1 - 1e-12))
+                logit_probability = float(np.log(clipped_probability / (1 - clipped_probability)))
+                summed_output = base_value + float(np.sum(values_1d))
+                base_is_probability = (
+                    abs(summed_output - model_probability)
+                    <= abs(summed_output - logit_probability)
+                )
+                return shap_values_dict, base_value, base_is_probability
+        except Exception as e:
+            print(f"TreeSHAP failed for {model_key}; trying permutation SHAP: {e}")
 
-    # 2) Fallback: model-agnostic explainer on a tiny background (1 row)
-    # NOTE: This avoids "no SHAP" for ensembles/wrappers, but can be slower.
-    # IMPORTANT: background must not be identical to the input row, otherwise permutation SHAP can collapse to all zeros.
+    # 2) Fallback: model-agnostic explainer using representative dataset rows.
     background = _BACKGROUND_REGISTRY.get(model_key)
     if background is None:
-        try:
-            # Build a small background set from the training dataset, aligned to the model's features.
-            df_bg_raw = pd.read_csv("CVD_Dataset.csv").sample(n=200, random_state=42)
-            if "CVD_Risk" in df_bg_raw.columns:
-                df_bg_raw = df_bg_raw.drop(columns=["CVD_Risk"])
-            background = _preprocess_dataset_frame(df_bg_raw, selected_model=selected_model)
-        except Exception:
-            # Last-resort: use the input row duplicated (may yield weak explanations).
-            background = input_df.copy()
+        df_bg_raw = pd.read_csv(DATASET_PATH)
+        if "CVD_Risk" in df_bg_raw.columns:
+            df_bg_raw = df_bg_raw.drop(columns=["CVD_Risk"])
+        if df_bg_raw.empty:
+            raise ValueError(f"Dataset '{DATASET_PATH}' contains no rows for SHAP explanations.")
+        df_bg_raw = df_bg_raw.sample(n=min(200, len(df_bg_raw)), random_state=42)
+        background = _preprocess_dataset_frame(df_bg_raw, selected_model=selected_model)
         _BACKGROUND_REGISTRY[model_key] = background
 
     masker = shap.maskers.Independent(background)
@@ -193,18 +214,21 @@ def _compute_shap_values_and_base(model_key: str, selected_model, input_df: pd.D
 
     base_values = np.asarray(getattr(explanation, "base_values", 0.0))
     if base_values.ndim >= 2:
-        base_value = float(base_values[0, 1] if base_values.shape[-1] >= 2 else base_values.reshape(-1)[0])
+        flattened_base_values = base_values.reshape(-1, base_values.shape[-1])
+        base_value = float(flattened_base_values[0, 1] if base_values.shape[-1] >= 2 else flattened_base_values[0, 0])
     else:
-        base_value = float(base_values.reshape(-1)[0] if base_values.size else 0.0)
+        flattened_base_values = base_values.reshape(-1)
+        base_value = float(flattened_base_values[1] if flattened_base_values.size >= 2 else flattened_base_values[0] if flattened_base_values.size else 0.0)
 
     shap_values_dict = {feature: float(val) for feature, val in zip(input_df.columns, values_1d)}
-    return shap_values_dict, base_value
+    return shap_values_dict, base_value, True
 
 
 def _shap_probability_breakdown(
     shap_values: dict,
     base_value: float,
     predicted_proba: float,
+    base_is_probability: bool = False,
     top_k: int = 10,
 ) -> list[dict]:
     """
@@ -214,10 +238,10 @@ def _shap_probability_breakdown(
     This keeps the core SHAP semantics: baseline + per-feature signed effects -> final prediction,
     but renders it in % points for non-technical users.
     """
-    p_base = _sigmoid(float(base_value))
+    p_base = float(base_value) if base_is_probability else _sigmoid(float(base_value))
     target_delta = float(predicted_proba) - float(p_base)  # probability units (0..1)
 
-    # Use raw SHAP values (typically log-odds) for stable attribution.
+    # Normalize effects to the difference between the prediction and its baseline.
     # SHAP guarantees: base_value + sum(shap_values) ~= model_output (in the same space).
     items = [(f, float(sv)) for f, sv in shap_values.items() if np.isfinite(sv)]
     if not items:
@@ -228,8 +252,15 @@ def _shap_probability_breakdown(
 
     denom = float(sum(v for _, v in items))  # use ALL features to avoid near-zero denom from top-k cancellation
     if abs(denom) < 1e-12:
-        # If prediction ~= baseline, deltas are inherently tiny; still return top-k with proportional zeros.
-        return [{"feature": f, "pct_points": 0.0} for f, _ in use]
+        if all(np.isclose(value, 0.0, atol=1e-12) for _, value in items):
+            return []
+        scale = 100.0 if base_is_probability else 100.0 * p_base * (1.0 - p_base)
+        breakdown = [{"feature": feature, "pct_points": float(value * scale)} for feature, value in use]
+        shown_sum = float(sum(item["pct_points"] for item in breakdown))
+        other_pp = float(target_delta * 100.0 - shown_sum)
+        if abs(other_pp) > 1e-10:
+            breakdown.append({"feature": "Other", "pct_points": other_pp})
+        return breakdown
 
     scale = float((target_delta * 100.0) / denom)  # convert to percentage points per SHAP unit
     breakdown = [{"feature": f, "pct_points": float(v * scale)} for f, v in use]
@@ -584,11 +615,10 @@ def _compute_model_comparison(force: bool = False) -> dict:
     if _MODEL_COMPARISON_CACHE is not None and not force:
         return _MODEL_COMPARISON_CACHE
 
-    dataset_path = "CVD_Dataset.csv"
     try:
-        df = pd.read_csv(dataset_path)
+        df = pd.read_csv(DATASET_PATH)
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Could not read dataset '{dataset_path}': {e}")
+        raise HTTPException(status_code=503, detail=f"Could not read dataset '{DATASET_PATH}': {e}")
 
     if "CVD_Risk" not in df.columns:
         raise HTTPException(status_code=503, detail="Dataset missing required target column 'CVD_Risk'")
@@ -606,7 +636,8 @@ def _compute_model_comparison(force: bool = False) -> dict:
             results.append({"model_key": model_key, "available": False, "error": str(e)})
 
     payload = {
-        "dataset": dataset_path,
+        "dataset": DATASET_PATH.name,
+        "n_rows": int(len(df)),
         "target": "CVD_Risk",
         "models": results,
     }
@@ -785,9 +816,12 @@ async def predict_cvd_risk(user_input: UserInput):
     prediction = selected_model.predict(input_df)[0]
 
     # probability
+    probability_error = None
     try:
         proba = selected_model.predict_proba(input_df)[0][1]
-    except:
+    except Exception as e:
+        probability_error = str(e)
+        print(f"predict_proba failed for {model_key}; using predicted class: {e}")
         proba = float(prediction)
 
     risk_percent = round(proba * 100, 2)
@@ -805,16 +839,21 @@ async def predict_cvd_risk(user_input: UserInput):
     # SHAP EXPLANATION (CORRECT PLACE)
     # ==============================
     try:
-        shap_values_dict, shap_base_value = _compute_shap_values_and_base(
+        shap_values_dict, shap_base_value, base_is_probability = _compute_shap_values_and_base(
             model_key=model_key,
             selected_model=selected_model,
             input_df=input_df,
         )
-        shap_base_proba = _sigmoid(float(shap_base_value))
+        shap_base_proba = (
+            float(shap_base_value)
+            if base_is_probability
+            else _sigmoid(float(shap_base_value))
+        )
         shap_breakdown = _shap_probability_breakdown(
             shap_values=shap_values_dict,
             base_value=shap_base_value,
             predicted_proba=float(proba),
+            base_is_probability=base_is_probability,
             top_k=10,
         )
     except Exception as e:
@@ -828,7 +867,9 @@ async def predict_cvd_risk(user_input: UserInput):
         "risk_probability": float(risk_percent),
         "risk_probability_text": f"{risk_percent}%",
         "risk_level": level,
+        "probability_error": probability_error,
         "shap_values": shap_values_dict,
+        "explanation_error": shap_values_dict.get("error") if isinstance(shap_values_dict, dict) else None,
         "shap_base_probability": None if shap_base_proba is None else round(float(shap_base_proba) * 100, 2),
         "shap_breakdown": shap_breakdown,
         "recommendations": recommendations,

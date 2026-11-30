@@ -23,5 +23,7 @@ Models_Performance/
 
 .git/
 .gitignore
+
+# Keep CVD_Dataset.csv available to the backend build.
 frontend/
 how_to_read_prediction_updated.pdf

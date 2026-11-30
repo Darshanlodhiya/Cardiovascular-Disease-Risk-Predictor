@@ -33,9 +33,9 @@ The main design goal is to keep predictions understandable, actionable, and safe
 
 ## 2) Project structure
 
-- `app.py`: Streamlit frontend
-- `main.py`: FastAPI backend, preprocessing, model loading, SHAP logic, recommendations
-- `requirements.txt`: Python dependencies
+- `frontend/app.py`: Streamlit frontend
+- `backend/main.py`: FastAPI backend, preprocessing, model loading, SHAP logic, recommendations
+- `frontend/requirements.txt`, `backend/requirements.txt`: service dependencies
 - `docker-compose.yml`: multi-service container orchestration
 - `Dockerfile`: container build instructions
 - `.dockerignore`: excludes unnecessary files from Docker build context
@@ -138,7 +138,7 @@ This section is based on your updated interpretation guide.
 
 ---
 
-## 5) Frontend details (`app.py`)
+## 5) Frontend details (`frontend/app.py`)
 
 UI capabilities:
 
@@ -153,13 +153,14 @@ UI capabilities:
 - Personalized recommendation cards
 - Optional cross-model comparison view
 
-Backend URL is configurable via environment variable:
+Backend URL is configurable via environment variable and has trailing slashes removed:
 
-- `API_BASE_URL` (default: `http://127.0.0.1:8003`)
+- `API_BASE_URL` (default: `http://127.0.0.1:8003`; set this to the backend service URL in Render)
+- Prediction requests time out after 60 seconds; model comparison can take longer and uses a 120-second timeout.
 
 ---
 
-## 6) Backend details (`main.py`)
+## 6) Backend details (`backend/main.py`)
 
 ### Main APIs
 
@@ -177,6 +178,7 @@ Backend URL is configurable via environment variable:
 
 - `GET /model-comparison`
   - computes evaluation metrics for all registered models on `CVD_Dataset.csv`
+  - returns dataset row count, validation split settings, per-model metrics, and confusion matrices
 
 - `GET /health`
   - health endpoint for monitoring and Docker healthchecks
@@ -200,20 +202,23 @@ Backend URL is configurable via environment variable:
 ### Install dependencies
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
+python -m pip install -r frontend/requirements.txt
 ```
 
 ### Start backend
 
 ```bash
-python -m uvicorn main:app --host 127.0.0.1 --port 8003
+python -m uvicorn backend.main:app --host 0.0.0.0 --port 8003
 ```
 
 ### Start frontend
 
 ```bash
-python -m streamlit run app.py --server.port 8501
+python -m streamlit run frontend/app.py --server.port 8501
 ```
+
+Run the backend and frontend in separate terminals from the repository root. The backend resolves the dataset relative to its source/image location, not the current working directory.
 
 Open:
 
@@ -228,6 +233,8 @@ This project is fully containerized with two services:
 
 - `backend` on port `8003`
 - `frontend` on port `8501`
+
+The backend Docker build context must be the repository root (`.`), because the dataset is stored at the root and copied into the image. The frontend build context is `frontend/`.
 
 ### Build and run
 
@@ -287,7 +294,25 @@ Open:
 
 ---
 
-## 9) Model files and selection
+## 9) Deploy on Render
+
+Create two Docker Web Services from the same repository:
+
+1. **Backend**
+   - Root/build context directory: repository root (`.`)
+   - Dockerfile: `backend/Dockerfile`
+   - Health check path: `/health`
+   - Keep the repository-root `CVD_Dataset.csv` in the Docker build context; the backend image copies it to `/app/CVD_Dataset.csv`.
+2. **Frontend**
+   - Root/build context directory: `frontend`
+   - Dockerfile: `Dockerfile`
+   - Set `API_BASE_URL` to the backend service's Render URL (for example, `https://<backend-service>.onrender.com`, without needing a trailing slash).
+
+Render supplies `PORT` to each service. After both deploy, open the frontend URL, submit a prediction, and run **Compare all models (validation)**. Confirm the explanation section contains drivers and percentage-point details, and that comparison results include metrics and confusion matrices.
+
+---
+
+## 10) Model files and selection
 
 Configured model artifacts:
 
@@ -304,16 +329,17 @@ If some model cannot load, backend keeps running and falls back to available mod
 
 ---
 
-## 10) Troubleshooting
+## 11) Troubleshooting
 
 ### Backend fails to start
 
 - Confirm model `.pkl` files exist in project root
-- Confirm `CVD_Dataset.csv` exists (needed for model comparison and some explainability paths)
+- Confirm `CVD_Dataset.csv` exists at the repository root and is included in the backend Docker build context (needed for model comparison and fallback explanations)
 - Reinstall dependencies:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
+python -m pip install -r frontend/requirements.txt
 ```
 
 ### Docker services are unhealthy
@@ -343,12 +369,12 @@ docker compose logs frontend --tail 200
 
 ---
 
-## 11) Development helpers
+## 12) Development helpers
 
 ### Syntax check
 
 ```bash
-python -m py_compile main.py app.py
+python -m py_compile backend/main.py frontend/app.py debug_call.py
 ```
 
 ### Quick backend call test
@@ -359,7 +385,7 @@ python debug_call.py
 
 ---
 
-## 12) Future improvements
+## 13) Future improvements
 
 - Add stricter API response models for output validation
 - Add unit tests for preprocessing and recommendation ordering
@@ -369,7 +395,6 @@ python debug_call.py
 
 ---
 
-## 13) Clinical and safety disclaimer
+## 14) Clinical and safety disclaimer
 
 This software supports education and risk screening only. It is **not** a substitute for professional medical diagnosis, treatment planning, or emergency care.
-
